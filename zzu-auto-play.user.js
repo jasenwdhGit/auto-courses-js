@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         郑大网课自动播放监控
 // @namespace    https://ols.v.zzu.edu.cn/
-// @version      1.3.1
+// @version      1.3.2
 // @description  每 15 秒检查播放状态：暂停续播 / 异常刷新重播 / 完成自动下一节（含跨章节自动展开目录）；点击事件驱动，适配 Edge 防自动播放策略
 // @author       jasenwdh by deepseek
 // @match        https://ols.v.zzu.edu.cn/*
@@ -21,6 +21,8 @@
     maxReloads: 5,         // 同一节课最多自动刷新次数，防止死循环
     clickWaitMs: 1200,     // 点击播放器后等待多久确认是否真的播起来
     muteFallback: true,    // 点击仍被拦截时，是否静音播放兜底（Edge 允许静音自动播放）
+    skipDone: true,        // 目录已标记"已完成"但视频没播完时，直接跳到下一课
+    doneSkipGapMs: 6000,   // 两次"已完成跳过"之间的最小间隔，防止连续跳课
     panel: true,           // 是否显示右下角控制面板
   };
 
@@ -318,7 +320,8 @@
   }
 
   /* ==================== 流程控制 ==================== */
-  function nextLesson() {
+  // why：切换原因，只用于日志，默认是正常播完
+  function nextLesson(why) {
     setTimeout(() => {
       const lessons = findLessons();
       // 从当前课之后往下找，避免回头跳到前面漏掉的课；后面没有才全局兜底（排除自己，
@@ -332,7 +335,7 @@
         stop();
         return;
       }
-      $log('本节完成 → 切换下一节：' + next.name.slice(0, 40), 'ok');
+      $log((why || '本节完成') + ' → 切换下一节：' + next.name.slice(0, 40), 'ok');
       currentLesson = next.name;
       reloadCount = 0;
       saveReloadCount(0);   // 换课后重置本课额度
@@ -376,6 +379,28 @@
     location.reload();
   }
 
+  /* ==================== 已完成课跳过 ==================== */
+  // 平台是在学习时长达标时就把目录状态改成"已完成"的，此时视频往往还剩一大截。
+  // 继续挂着播纯粹空耗时间，所以巡检时顺带看一眼目录：本节若已完成，直接切下一课。
+  const doneSkipped = {};        // 已因"已完成"跳过的课，防止同一节反复触发
+  let lastDoneSkipAt = 0;        // 上次跳过的时间，用于限制连跳间隔
+
+  function skipIfDone() {
+    if (!CFG.skipDone || !monitoring) return false;
+    // 当前课名来自脚本自己的点击/切课记录，没记到就无从判断，跳过检查
+    if (!currentLesson || doneSkipped[currentLesson]) return false;
+    if (Date.now() - lastDoneSkipAt < CFG.doneSkipGapMs) return false;
+
+    const cur = findLessons().find(l => l.name === currentLesson);
+    if (!cur || cur.status !== 'done') return false;
+
+    doneSkipped[currentLesson] = 1;
+    lastDoneSkipAt = Date.now();
+    $log('目录已标记「已完成」→ 跳过本节剩余内容，直接下一课', 'ok');
+    nextLesson('本节已完成（目录）');
+    return true;
+  }
+
   function check() {
     if (!monitoring) return;
     const v = getVideo();
@@ -396,6 +421,9 @@
       nextLesson();
       return;
     }
+
+    // 目录已完成但视频没播完：平台记账早于片尾，剩下的不用再播
+    if (skipIfDone()) return;
 
     // 进度停滞判定（仅在应播放状态下）
     if (Math.abs(t - lastTime) > 0.3) {
