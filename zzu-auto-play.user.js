@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         郑大网课自动播放监控
 // @namespace    https://ols.v.zzu.edu.cn/
-// @version      1.2.0
-// @description  每 15 秒检查播放状态：暂停续播 / 异常刷新重播 / 完成自动下一节（点击事件版，适配 Edge 防自动播放策略）
+// @version      1.3.1
+// @description  每 15 秒检查播放状态：暂停续播 / 异常刷新重播 / 完成自动下一节（含跨章节自动展开目录）；点击事件驱动，适配 Edge 防自动播放策略
 // @author       jasenwdh by deepseek
 // @match        https://ols.v.zzu.edu.cn/*
 // @grant        none
@@ -246,15 +246,69 @@
         if (count > 1) break;
         row = parent;
       }
-      const scopeText = row.textContent || '';
-      const status = /未完成/.test(scopeText) ? 'todo'
-                   : /已完成/.test(scopeText) ? 'done' : 'unknown';
+      // 状态优先取行内 .item-status，避免课程名里恰好含"已完成"三字被误判
+      const statusEl = row.querySelector('.item-status');
+      const scopeText = statusEl ? (statusEl.textContent || '') : (row.textContent || '');
+      // 只有明确"已完成"才算 done；未完成、百分比进度（如 52%）、识别不出的一律 todo
+      const status = /已完成/.test(scopeText) ? 'done' : 'todo';
       out.push({ name: text, el: el, row: row, status: status });
     }
     return out;
   }
 
-  function clickLesson(lesson) {
+  /* ==================== 章节目录展开 ==================== */
+  // 课程列表是 Element UI 的 el-collapse。折叠的章节 display:none，里面的条目
+  // 能被 findLessons() 扫到，但 getBoundingClientRect() 全是 0，点了等于点在 (1,1)，
+  // 所以跨章节切课时必须先把这个章节展开。
+  function isElementVisible(el) {
+    if (!el) return false;
+    if (el.offsetParent === null && getComputedStyle(el).position !== 'fixed') return false;
+    const st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden';
+  }
+
+  // 元素是否位于一个处于折叠状态的章节里
+  function isInCollapsedChapter(el) {
+    let node = el;
+    while (node && node !== document.body) {
+      if (node.classList && node.classList.contains('el-collapse-item__wrap')) {
+        return !isElementVisible(node);
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  // 点开元素所在的章节标题，返回章节名（失败返回空串）
+  function expandChapterOf(el) {
+    let node = el;
+    while (node && node !== document.body) {
+      if (node.classList && node.classList.contains('el-collapse-item')) {
+        const header = node.querySelector('.el-collapse-item__header');
+        if (!header) return '';
+        simulateClick(header);
+        return (header.textContent || '').trim().slice(0, 20);
+      }
+      node = node.parentElement;
+    }
+    return '';
+  }
+
+  function clickLesson(lesson, retry) {
+    retry = retry || 0;
+    const anchor = lesson.row || lesson.el;
+
+    // 目标在折叠章节内：先展开，等折叠动画（约 300ms）结束后再点
+    if (retry < 2 && isInCollapsedChapter(anchor)) {
+      const title = expandChapterOf(anchor);
+      $log('目标在折叠章节「' + title + '」→ 自动展开目录', 'ok');
+      setTimeout(() => {
+        try { if (anchor.scrollIntoView) anchor.scrollIntoView({ block: 'center' }); } catch (e) {}
+        clickLesson(lesson, retry + 1);
+      }, 600);
+      return true;
+    }
+
     // 优先点击该行内的"播放"按钮
     const btns = Array.from(lesson.row.querySelectorAll('button, a'));
     const playBtn = btns.find(b => /^\s*播放\s*$|play/i.test(b.textContent || ''));
@@ -267,7 +321,12 @@
   function nextLesson() {
     setTimeout(() => {
       const lessons = findLessons();
-      const next = lessons.find(l => l.status === 'todo');
+      // 从当前课之后往下找，避免回头跳到前面漏掉的课；后面没有才全局兜底（排除自己，
+      // 防止状态还没刷新成"已完成"时点回同一节）
+      const cur = lessons.findIndex(l => l.name === currentLesson);
+      const after = cur >= 0 ? lessons.slice(cur + 1) : lessons;
+      const next = after.find(l => l.status === 'todo')
+                || lessons.find(l => l.status === 'todo' && l.name !== currentLesson);
       if (!next) {
         $log('所有课程均已完成，停止监控', 'ok');
         stop();
@@ -276,11 +335,32 @@
       $log('本节完成 → 切换下一节：' + next.name.slice(0, 40), 'ok');
       currentLesson = next.name;
       reloadCount = 0;
+      saveReloadCount(0);   // 换课后重置本课额度
       pauseLogged = false;
       clickLesson(next);
       startTries = 0;
       setTimeout(autoStart, CFG.startDelay);
     }, 800);   // 等列表状态异步刷新，避免又点回已完成的那一节
+  }
+
+  /* ==================== 刷新计数（跨刷新保留） ==================== */
+  // reloadCount 原来只存内存，location.reload() 后归零，maxReloads 永远触发不了，
+  // 卡死的视频会被无限刷新。sessionStorage 在同一个标签页内刷新时保留、关掉标签页自动清空，
+  // 正好是"本节课本标签页内已经刷了几次"这个语义。
+  const RELOAD_KEY = 'zzu-auto-reload';
+
+  function readReloadCount(lesson) {
+    try {
+      const d = JSON.parse(sessionStorage.getItem(RELOAD_KEY) || 'null');
+      if (d && d.lesson === lesson && typeof d.count === 'number') return d.count;
+    } catch (e) {}
+    return 0;
+  }
+
+  function saveReloadCount(count) {
+    try {
+      sessionStorage.setItem(RELOAD_KEY, JSON.stringify({ lesson: currentLesson, count: count }));
+    } catch (e) {}
   }
 
   function handleBroken(reason) {
@@ -291,6 +371,7 @@
       return;
     }
     reloadCount = n;
+    saveReloadCount(n);   // 必须先落盘，location.reload() 会清空内存
     $log('异常（' + reason + '）→ 刷新页面重播 ' + n + '/' + CFG.maxReloads, 'err');
     location.reload();
   }
@@ -362,16 +443,22 @@
     }
   }
 
-  function start() {
+  // reset 为 true 表示用户手动点了「继续」，此时重置本课刷新额度
+  function start(reset) {
     const lessons = findLessons();
     const todo = lessons.find(l => l.status === 'todo');
     currentLesson = todo ? todo.name : (lessons[0] ? lessons[0].name : '');
+    reloadCount = reset ? 0 : readReloadCount(currentLesson);
+    saveReloadCount(reloadCount);
     monitoring = true;
     lastProgressAt = Date.now();
     pauseLogged = false;
     clearInterval(timer);
     timer = setInterval(check, CFG.checkMs);
     $log('监控启动：每 ' + CFG.checkMs / 1000 + ' 秒检查一次', 'ok');
+    if (reloadCount > 0) {
+      $log('本课刷新前已重试 ' + reloadCount + '/' + CFG.maxReloads + ' 次，继续累计', 'warn');
+    }
     setTimeout(autoStart, CFG.startDelay);
   }
 
@@ -429,7 +516,7 @@
     };
 
     document.getElementById('zap-toggle').onclick = () => {
-      if (monitoring) { stop(); } else { start(); }
+      if (monitoring) { stop(); } else { start(true); }
       document.getElementById('zap-toggle').textContent = monitoring ? '暂停' : '继续';
     };
     document.getElementById('zap-next').onclick = () => nextLesson();
